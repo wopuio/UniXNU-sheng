@@ -1,0 +1,59 @@
+Say on the console which client let a power change wait until the time ran out.
+Adapted from OPPO Pad Mini's 0052-opd2515-sleep-late-clients.patch; sheng's serial console prints with kprintf
+(boot-arg serial=3). Every line names the service, its power state change (current -> new) and the notification
+phase, so a sleep, a wake and the power change of another service can be told apart. Nothing is printed when
+every client answers.
+
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -6216,6 +6216,8 @@ IOService::tellChangeDown( unsigned long stateNum )
+ 	return tellClientsWithResponse( kIOMessageDeviceWillPowerOff );
+ }
+ 
++extern "C" void kprintf(const char *fmt, ...) __printflike(1, 2);
++
+ //*********************************************************************************
+ // cleanClientResponses
+ //
+@@ -6250,6 +6252,9 @@ logAppTimeouts( OSObject * object, void * arg )
+ 			}
+ 
+ 			PM_ERROR("PM notification timeout (pid %d, %s)\n", pid, name);
++			kprintf("[pm] no answer (%s %u->%lu, %s): pid %d %s\n",
++			    context->us->getName(), context->us->getPowerState(), context->stateNumber,
++			    getNotificationPhaseString(context->notifyType), pid, name);
+ 
+ 			// TODO: record message type if possible
+ 			IOService::getPMRootDomain()->pmStatsRecordApplicationResponse(
+@@ -6277,9 +6282,12 @@ logClientTimeouts( OSObject * object, void * arg )
+ 		if (timeout) {
+ 			if (context->us == IOService::getPMRootDomain()) {
+ 				// Root domain clients
++				const char * clientName = IOService::getPMRootDomain()->getNotificationClientName(object);
+ 				PM_ERROR("PM %snotification timeout (%s)\n",
+-				    isPriorityClient ? "priority " : "",
+-				    IOService::getPMRootDomain()->getNotificationClientName(object));
++				    isPriorityClient ? "priority " : "", clientName);
++				kprintf("[pm] no answer (%s %u->%lu, %s): %s\n",
++				    context->us->getName(), context->us->getPowerState(), context->stateNumber,
++				    getNotificationPhaseString(context->notifyType), clientName);
+ 			} else {
+ 				// Non root domain clients
+ 				char id[30];
+@@ -6309,6 +6317,16 @@ void
+ IOService::cleanClientResponses( bool logErrors )
+ {
+ 	if (logErrors && fResponseArray) {
++		if (IS_ROOT_DOMAIN && fNotifyClientArray) {
++			for (unsigned int i = 0; i < fResponseArray->getCount(); i++) {
++				OSObject * client = fNotifyClientArray->getObject(i);
++				if (fResponseArray->getObject(i) != kOSBooleanTrue && client != NULL) {
++					kprintf("[pm] late (%s %u->%lu, %s): %s\n",
++					    getName(), getPowerState(), fHeadNotePowerState, getNotificationPhaseString(fOutOfBandParameter),
++					    getPMRootDomain()->getNotificationClientName(client));
++				}
++			}
++		}
+ 		if (fNotifyClientArray) {
+ 			IOPMInterestContext context;

@@ -16,6 +16,8 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <stdio.h>
+#include <string.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
@@ -24,6 +26,9 @@ extern "C" {
 #include "TouchBoard.h"
 }
 #include "ShengPowerPolicy.h"
+#include "ShengSleepPlan.h"
+#include "ShengSleepRpmh.h"
+#include "ShengUfsPark.h"
 
 // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
 struct armcpu_sleep_board {
@@ -64,6 +69,16 @@ extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_impor
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
 extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));          // ArmCpu
+// The ArmCpu extensions added by patches/armcpu/sheng-sleep-deep-wait.patch. Absent on an older ArmCpu: the board
+// still sleeps, but only with the state chosen at goDown() and without the last-moment deepWait() re-check.
+extern "C" int armcpu_sleep_register_poll(int (*)(void), uint32_t ms) __attribute__((weak_import));
+extern "C" int armcpu_sleep_register_wait(int (*)(void)) __attribute__((weak_import));
+extern "C" uint32_t armcpu_sleep_wake_after(int set, uint32_t seconds) __attribute__((weak_import));
+// Optional board quiesce hooks for the deepest state, all weak: an unimplemented part simply never blocks the sleep.
+extern "C" int sheng_video_sleep(int rest) __attribute__((weak_import));
+extern "C" int sheng_video_powered(void) __attribute__((weak_import));
+extern "C" void sheng_video_slept(void) __attribute__((weak_import));
+extern "C" int sheng_ufs_park_init(void) __attribute__((weak_import));
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -72,6 +87,11 @@ extern "C" {
 volatile int32_t sheng_sleep_stats[8];
 // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
 volatile uint32_t sheng_system_sleeping;
+// Kernel patch sheng-platform-sleep.patch refuses every sleep until the board's deep-sleep path is ready (opd2515_sleep_ready analogue).
+unsigned int sheng_sleep_ready;
+// [0] chosen depth, [1] deep CPU_SUSPEND waits, [2] refusals, [3] last PSCI error, [4] RPMh sleep votes,
+// [5] last cut (sheng_sleep::Cut), [6] PSCI_SET_SUSPEND_MODE rc, [7] RPMh init rc.
+volatile int32_t sheng_deep_sleep_stats[8];
 }
 
 namespace {
@@ -82,6 +102,65 @@ volatile uint32_t gSleepGenSeq;
 #endif
 volatile uint64_t gSleepGenState;
 volatile uint32_t gLidLatestClosed;
+
+// ---- Deep sleep state and PSCI OSI negotiation (ShengSleepPlan.h) ----
+// Depth 0 WFI, 1 C4 (0x40000004, core power-down), 2 CL5, 3 SS3. Unknown state words default to 0 (WFI), so a
+// misconfigured boot-arg can never send an unvalidated PSCI state to Gunyah. The default depth is 1: on board the
+// cluster state 0x41000044 reset to fastboot on lid wake (porting.toml:2010), so CL5/SS3 must be explicitly enabled
+// with state words taken from the live DTB's idle-states via platform-sleep-states=0,40000004,<cl5>,<ss3>.
+uint32_t gStates[SHENG_SLEEP_STATE_COUNT] = {0u, SHENG_SLEEP_DEFAULT_PSCI_STATE, 0u, 0u};
+volatile uint32_t gDepth = ShengSleepC4;       // requested depth (boot-arg platform-sleep-depth, 0..3)
+volatile uint32_t gDepthNow = ShengSleepC4;    // depth of the sleep now being planned
+volatile uint32_t gDown, gWaking, gCut, gCutRow;
+volatile int32_t gVotesRc;
+volatile int32_t gUfsParkRc = 1;
+volatile int32_t gVideoRc = 1;
+volatile uint32_t gDeepRefused;
+volatile uint32_t gPollMs = 1000u;
+int32_t smcCall(uint32_t fn, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2) {
+#if defined(__arm64__)
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+    if (r1) *r1 = x1;
+    if (r2) *r2 = x2;
+    return static_cast<int32_t>(x0);
+#else
+    (void)fn; (void)a1; (void)a2; (void)r1; (void)r2;
+    return -1;
+#endif
+}
+int32_t psci(uint32_t fn, uint64_t a1) {return smcCall(fn, a1, 0, nullptr, nullptr);}
+sheng_sleep::SuspendMode gSuspendMode;
+
+uint64_t nowTicks() {
+#if defined(__arm64__)
+    uint64_t t = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
+#else
+    return 0;
+#endif
+}
+// Preconditions for withdrawing the rails in the deepest state: goDown() has run, the storage controller is parked,
+// and the video core is not on. Asked again by the last core, so nothing can change after the answer.
+bool othersRest() {return __atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u;}
+bool storageRest() {return gUfsParkRc == 0;}
+bool videoOn() {return sheng_video_powered && sheng_video_powered() != 0;}
+
+// Final gate before a state reaches ArmCpu / Gunyah: even if boot-arg parsing was bypassed or gStates was
+// otherwise overwritten, the known-dangerous cluster state can never be issued. Falls back to the known-safe
+// C4 state and counts the block in sheng_deep_sleep_stats[5].
+uint32_t safePsciState(uint32_t word) {
+    if (sheng_sleep_state_forbidden(word)) {
+        ++sheng_deep_sleep_stats[5];
+        return gStates[ShengSleepC4];
+    }
+    return word;
+}
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 uint32_t nextSleepGen() {
@@ -160,6 +239,25 @@ void prepare() {
     if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
+    // Last-moment deep sleep check: on the boot core with every other core off and interrupts masked. The firmware
+    // grants OS-initiated (OSI) suspend mode only when all other cores are off, so negotiate here as OPPO does.
+    if (gDepthNow >= ShengSleepCL5) {
+        gSuspendMode.begin();
+        gSuspendMode.enter([](uint32_t mode) {return psci(SHENG_PSCI_SET_SUSPEND_MODE, mode);},
+                           [] {const uint64_t t0 = nowTicks(); while (nowTicks() - t0 < 1920u) {}});   // 100 us
+        sheng_deep_sleep_stats[6] = gSuspendMode.rc();
+        const bool mayGo = sheng_sleep::votesMayGo(gSuspendMode.ours(), gDepthNow, othersRest(), gUfsParkRc,
+                                                   videoOn() ? 1 : 0);
+        if (gDepthNow == ShengSleepSS3 && mayGo && gVotesRc <= 0) {
+            gVotesRc = sheng_rpmh_sleep_votes_prepare();
+            if (gVotesRc > 0) gVotesRc = sheng_rpmh_sleep_votes_write();
+            sheng_deep_sleep_stats[4] = gVotesRc;
+        }
+        if (gDepthNow == ShengSleepSS3 && !mayGo) gCut = static_cast<int32_t>(sheng_sleep::kPartRefused);
+        uint32_t state = gSuspendMode.ours() ? sheng_sleep::stateFor(gStates, gDepthNow) : gStates[ShengSleepC4];
+        if (gDepthNow == ShengSleepSS3 && gVotesRc <= 0) state = gStates[ShengSleepC4];
+        if (armcpu_sleep_psci_control) (void)armcpu_sleep_psci_control(1, safePsciState(state));
+    }
 }
 
 int shouldWake(uint32_t intid) {
@@ -175,6 +273,13 @@ int shouldWake(uint32_t intid) {
 }
 
 void restore() {
+    // Restore the rails before the storage controller's link comes back (OPPO Opd2515Sleep.cpp::restore order).
+    if (gVotesRc > 0) sheng_rpmh_sleep_votes_drop();
+    if (gUfsParkRc == 0) {
+        if (sheng_video_slept) sheng_video_slept();
+        gUfsParkRc = sheng_ufs_unpark();
+    }
+    gVotesRc = 0;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
     }
@@ -194,6 +299,80 @@ const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, size
 // ArmCpu's deep wait (platform-sleep-psci): the tick above is the watchdog ping, so the watchdog goes off for the sleep instead.
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
 void tickResume() {if (boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();}
+
+// ---- Deep sleep plan (adapted from OPPO Pad Mini's goDown/comeUp/deepWait/poll) ----
+int poll(void);
+// goDown() runs while the system still works, before ArmCpu computes the PSCI power_state for this sleep. That is why the
+// chosen state is written with armcpu_sleep_psci_control() here, not later in prepare(): ArmCpu reads it before prepare().
+void goDown() {
+    if (__atomic_load_n(&gDown, __ATOMIC_ACQUIRE) != 0u) return;
+    __atomic_store_n(&gWaking, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gDown, 1u, __ATOMIC_SEQ_CST);
+    gCut = 0u;
+    gDepthNow = gDepth;
+    gVotesRc = 0;
+    gSuspendMode.begin();
+    sheng_deep_sleep_stats[0] = static_cast<int32_t>(gDepthNow);
+    // The RPMh command DB and RSC are mapped once; failure only limits how deep we may go.
+    sheng_deep_sleep_stats[7] = sheng_rpmh_sleep_init();
+    gVideoRc = sheng_video_sleep ? sheng_video_sleep(1) : 1;
+    if (gDepthNow >= ShengSleepSS3 && sheng_ufs_park_init && sheng_ufs_park_init() == 0) {
+        gUfsParkRc = sheng_ufs_park(kShengUfsParkAll & ~kShengUfsParkPhyAux);
+        sheng_deep_sleep_stats[4] = gUfsParkRc;
+    } else {
+        gUfsParkRc = 1;
+    }
+    // ArmCpu reads gSleepPsciState before board->prepare(), so publish the state for this sleep now.
+    const uint32_t state = gSuspendMode.ours() ? sheng_sleep::stateFor(gStates, gDepthNow) : gStates[ShengSleepC4];
+    if (armcpu_sleep_psci_control) (void)armcpu_sleep_psci_control(1, safePsciState(state));
+    if (armcpu_sleep_register_poll) (void)armcpu_sleep_register_poll(poll, gPollMs);
+    __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sheng_sleep_ready, 1u, __ATOMIC_RELEASE);
+}
+
+void comeUp() {
+    if (!__atomic_exchange_n(&gWaking, 1u, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&gDown, 0u, __ATOMIC_RELEASE);
+        gCut = 0u;
+        gVotesRc = 0;
+        gUfsParkRc = 1;
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+// The next wake for the RPMh power controller: the virtual timer's own deadline, or "not planned" while the timer is off.
+void tellNextWake() {
+#if defined(__arm64__)
+    uint64_t ctl = 0, cval = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntv_ctl_el0\n\tmrs %1, cntv_cval_el0" : "=r"(ctl), "=r"(cval));
+    if (sheng_rpmh_next_wake) sheng_rpmh_next_wake((ctl & 3u) == 1u ? cval : ~0ULL);
+#endif
+}
+
+// Instead of one WFI; called by ArmCpu when patches/armcpu/sheng-sleep-deep-wait.patch installs armcpu_sleep_register_wait.
+// 0 = not handled, the caller waits with WFI; 1 = this wait did a PSCI CPU_SUSPEND.
+int deepWait() {
+    const uint32_t depth = gDepthNow;
+    if (depth == 0u || depth > ShengSleepSS3 || gStates[depth] == 0u) return 0;
+    if (sheng_sleep_state_forbidden(gStates[depth])) {++sheng_deep_sleep_stats[5]; return 0;}
+    if (depth >= ShengSleepCL5 && !gSuspendMode.ours()) return 0;
+    if (depth == ShengSleepSS3 && (gVotesRc <= 0 || gCut != static_cast<uint32_t>(sheng_sleep::kAsPlanned))) return 0;
+    if (depth == ShengSleepSS3) tellNextWake();
+    const int32_t rc = psci(SHENG_PSCI_CPU_SUSPEND, safePsciState(gStates[depth]));
+    if (rc == 0) {
+        sheng_deep_sleep_stats[1] = sheng_deep_sleep_stats[1] + 1;
+        return 1;
+    }
+    sheng_deep_sleep_stats[2] = sheng_deep_sleep_stats[2] + 1;
+    sheng_deep_sleep_stats[3] = rc;
+    if (gDeepRefused < 64u) ++gDeepRefused;
+    return 0;
+}
+
+int poll(void) {
+    if (sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+    return 0;
+}
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // The wake sources a sleep can count on: the keyboard probe past its interrupt step (stage 5 and on) holds the TLMM summary, the
@@ -236,9 +415,11 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        goDown();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
+        IOLog("sheng sleep: sleeping, depth %u (psci %x), lid %s; wakes by lid %s, power key %s\n",
+              gDepthNow, gStates[gDepthNow <= (uint32_t)ShengSleepSS3 ? gDepthNow : (uint32_t)ShengSleepC4], gLidClosedAtSleep ? "closed" : "open",
               (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
         break;
     }
@@ -247,6 +428,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        comeUp();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -272,6 +454,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        comeUp();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -312,10 +495,42 @@ void sleepThread(void *, wait_result_t) {
     sheng_sleep_stats[5] = rc;
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
-    // Default platform-sleep PSCI deep wait to core-level 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
-    uint32_t psciArg = 0;
-    if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
-        (void)armcpu_sleep_psci_control(1, 0x40000004u);
+    // PSCI state words for depths 0..3 come from the board's live DTB idle-states; pass them with
+    // platform-sleep-states=0,40000004,<cl5>,<ss3> and raise the depth with platform-sleep-depth=0..3.
+    // Without them the board stays at C4 (0x40000004): cluster collapse 0x41000044 reset to fastboot on lid wake.
+    char statesText[128] = {0};
+    if (PE_parse_boot_arg("platform-sleep-states", statesText, sizeof statesText)) {
+        uint32_t parsed[SHENG_SLEEP_STATE_COUNT] = {};
+        if (sheng_sleep_parse_states(statesText, parsed) > 0) {
+            const int blocked = sheng_sleep_sanitize_states(parsed);
+            if (blocked > 0) {
+                sheng_deep_sleep_stats[5] = sheng_deep_sleep_stats[5] + blocked;
+                IOLog("sheng sleep: refused %d forbidden cluster state(s) 0x%x in platform-sleep-states\n",
+                      blocked, SHENG_SLEEP_FORBIDDEN_CLUSTER);
+            }
+            for (uint32_t i = 0u; i < SHENG_SLEEP_STATE_COUNT; ++i) gStates[i] = parsed[i];
+        }
+    }
+    uint32_t depth = ShengSleepC4, psciArg = 0;
+    if (PE_parse_boot_argn("platform-sleep-depth", &depth, sizeof depth)) {
+        if (depth > ShengSleepSS3) depth = ShengSleepC4;
+        gDepth = depth;
+    }
+    if (PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg)) {
+        // Legacy single-state boot-arg: use it for the requested depth (historically core-level).
+        if (sheng_sleep_state_forbidden(psciArg)) {
+            ++sheng_deep_sleep_stats[5];
+            IOLog("sheng sleep: refused forbidden cluster state 0x%x in platform-sleep-psci\n",
+                  SHENG_SLEEP_FORBIDDEN_CLUSTER);
+        } else {
+            gStates[gDepth] = psciArg;
+        }
+    }
+    while (gDepth > 0u && gStates[gDepth] == 0u) --gDepth;
+    if (armcpu_sleep_register_wait && armcpu_sleep_register_wait(deepWait) == 0) {
+        IOLog("sheng sleep: board deep wait registered (depth %u)\n", gDepth);
+    }
+    if (armcpu_sleep_psci_control) (void)armcpu_sleep_psci_control(1, safePsciState(gStates[gDepth]));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
@@ -354,4 +569,14 @@ extern "C" __attribute__((weak, visibility("hidden"))) void sheng_display_standb
 
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t sheng_display_standby_wake_gen(void) {
     return 0u;
+}
+
+extern "C" void sheng_sleep_format_status(char *buf, size_t cap) {
+    char rpmh[128] = "off";
+    sheng_rpmh_sleep_format_status(rpmh, sizeof rpmh);
+    snprintf(buf, cap, "stage=%d ready=%u depth=%u/%u psci=%x votes=%d waits=%d refused=%d last_err=%d cut=%d mode=%d; %s",
+             sheng_sleep_stats[0], __atomic_load_n(&sheng_sleep_ready, __ATOMIC_ACQUIRE),
+             gDepthNow, gDepth, gStates[gDepth <= (uint32_t)ShengSleepSS3 ? gDepth : (uint32_t)ShengSleepC4],
+             sheng_deep_sleep_stats[4], sheng_deep_sleep_stats[1], sheng_deep_sleep_stats[2],
+             sheng_deep_sleep_stats[3], gCut, sheng_deep_sleep_stats[6], rpmh);
 }

@@ -13,6 +13,11 @@ extern "C" {
 
 #define QCOM_CMD_DB_MAGIC 0x0c0330dbu
 #define QCOM_RPMH_MAX_LEVELS 16u
+/* Sleep-set vote values (Linux drivers/soc/qcom/rpmh-rsc.c, tcs.h, bcm-voter.c): a rail at 0 collapses,
+ * a BCM at VOTE_NONE withdraws its bandwidth request, and COMMIT/VALID mark a BCM command's last word. */
+#define QCOM_RPMH_VOTE_NONE 0x40000000u
+#define QCOM_RPMH_BCM_COMMIT (1u << 30)
+#define QCOM_RPMH_BCM_VALID  (1u << 29)
 
 typedef struct {
     uint32_t address;

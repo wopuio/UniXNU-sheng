@@ -11,6 +11,75 @@
 #ifndef SHENG_SLEEP_H
 #define SHENG_SLEEP_H
 #include <stdint.h>
+#include <stddef.h>
+
+// Deep sleep depth of the boot core's wait: 0 WFI, 1 C4 (core power-down), 2 CL5 (cluster), 3 SS3 (system, rails collapsed).
+// State words are board-specific and must come from the live DTB's idle-states (or boot-arg platform-sleep-states);
+// 0x40000004 is sheng's known-safe core-level power-down (cluster state 0x41000044 reset to fastboot on lid wake).
+enum sheng_sleep_depth {ShengSleepWfi = 0u, ShengSleepC4 = 1u, ShengSleepCL5 = 2u, ShengSleepSS3 = 3u};
+#define SHENG_SLEEP_STATE_COUNT 4u
+#define SHENG_SLEEP_DEFAULT_PSCI_STATE 0x40000004u
+#define SHENG_PSCI_CPU_SUSPEND 0xc4000001u
+#define SHENG_PSCI_SET_SUSPEND_MODE 0x8400000fu
+#define SHENG_PSCI_SYSTEM_RESET 0x84000009u
+
+// Parse "0,40000004,1000054,200b354" (hex without a 0x prefix, or with it) into states[4]. Returns how many entries
+// were parsed (1..4), -1 on bad syntax; a leading 0 means WFI for that depth.
+static inline int sheng_sleep_parse_states(const char *text, uint32_t states[SHENG_SLEEP_STATE_COUNT])
+{
+    if (!text || !states) return -1;
+    for (uint32_t i = 0u; i < SHENG_SLEEP_STATE_COUNT; ++i) states[i] = 0u;
+    uint32_t i = 0u, val = 0u;
+    int digits = 0;
+    for (const char *p = text; ; ++p) {
+        if (*p == 'x' || *p == 'X') {if (digits == 1 && val == 0u) continue; return -1;}
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else {
+            if (digits == 0 || i >= SHENG_SLEEP_STATE_COUNT) return -1;
+            states[i++] = val;
+            if (*p != ',') break;
+            val = 0u; digits = 0;
+            continue;
+        }
+        if (val > (0xffffffffu - (uint32_t)d) / 16u) return -1;
+        val = val * 16u + (uint32_t)d;
+        ++digits;
+    }
+    return (int)i;
+}
+
+// Known-dangerous cluster-level PSCI power_state on sheng: on lid wake it reset the tablet into fastboot
+// (porting.toml:2010, revision 732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1). C4 (0x40000004) is the deepest
+// state verified safe on hardware. Never emit this state to Gunyah, even when a boot-arg or the live DTB's
+// idle-states declares it: it is a firmware-level hazard, not a configuration choice.
+#define SHENG_SLEEP_FORBIDDEN_CLUSTER 0x41000044u
+
+// True for a state word that must never reach PSCI CPU_SUSPEND on sheng.
+static inline int sheng_sleep_state_forbidden(uint32_t word)
+{
+    return word == SHENG_SLEEP_FORBIDDEN_CLUSTER;
+}
+
+// Sanitize a parsed states[4] table in place, replacing forbidden states with safe ones; returns how many
+// states were blocked. Slot 1 (C4) falls back to SHENG_SLEEP_DEFAULT_PSCI_STATE, deeper slots become 0 (WFI)
+// so the caller's depth selection walks back down to C4 rather than issuing a dangerous state. NULL -> 0.
+static inline int sheng_sleep_sanitize_states(uint32_t states[SHENG_SLEEP_STATE_COUNT])
+{
+    if (!states) return 0;
+    int blocked = 0;
+    for (uint32_t i = 0u; i < SHENG_SLEEP_STATE_COUNT; ++i) {
+        if (!sheng_sleep_state_forbidden(states[i])) continue;
+        states[i] = (i == (uint32_t)ShengSleepC4) ? SHENG_SLEEP_DEFAULT_PSCI_STATE : 0u;
+        ++blocked;
+    }
+    return blocked;
+}
+
+// One-line deep-sleep status for diagnostics (ShengSleep.cpp).
+void sheng_sleep_format_status(char *buf, size_t cap);
 
 #define SHENG_SLEEP_GPIO_COUNT 210u
 #define SHENG_SLEEP_LID_GPIO 171u

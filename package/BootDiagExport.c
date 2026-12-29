@@ -19,7 +19,22 @@
 
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
+extern void sheng_sleep_format_status(char *buf, size_t cap) __attribute__((weak_import));   // ShengSleep.cpp (extern "C")
+extern volatile int32_t sheng_deep_sleep_stats[8] __attribute__((weak_import));              // ShengSleep.cpp
 SYSCTL_DECL(_kern);
+// One-line deep-sleep status for staged C4/CL5/SS3 power testing (read with `sysctl -n kern.sheng.sleep_status`).
+// Returns ENOENT when the board's sleep driver is not linked, so sheng-sleepd and scripts/sheng-sleep-stress.py can gate on it.
+static int sheng_sleep_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[256];
+  if (!&sheng_sleep_format_status) return ENOENT;
+  sheng_sleep_format_status(text, sizeof text);
+  return SYSCTL_OUT(req, text, strlen(text));
+}
+SYSCTL_NODE(_kern, OID_AUTO, sheng, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "Xiaomi Pad 6S Pro (sheng) board");
+static const char d_sheng_sleep_status[] BDE_DC = "One-line deep-sleep status: stage, ready, depth, psci, votes, waits, refused, last_err, cut, mode";
+SYSCTL_PROC(_kern_sheng, OID_AUTO, sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sheng_sleep_status, "A",
+            d_sheng_sleep_status);
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -788,9 +803,12 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
   if (value < 0) return EINVAL;
+  // Never allow the known-dangerous cluster state through this writable sysctl (porting.toml:2010).
+  // Keep in sync with SHENG_SLEEP_FORBIDDEN_CLUSTER in ShengSleep.h.
+  if ((uint32_t)value == 0x41000044u) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down; cluster 0x41000044 forbidden: fastboot reset on lid wake)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -1630,6 +1648,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&sheng_deep_sleep_stats && sheng_deep_sleep_stats[0] != 0) {
+    static const char f_sdeep[] BL_DC_STR =
+      "[sleep deep] depth=%d waits=%d refused=%d last_err=%d votes=%d blocked=%d mode=%d init=%d\n";
+    DD_PUT(f_sdeep, sheng_deep_sleep_stats[0], sheng_deep_sleep_stats[1], sheng_deep_sleep_stats[2],
+           sheng_deep_sleep_stats[3], sheng_deep_sleep_stats[4], sheng_deep_sleep_stats[5],
+           sheng_deep_sleep_stats[6], sheng_deep_sleep_stats[7]);
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
     static const char f_sdp[] BL_DC_STR =

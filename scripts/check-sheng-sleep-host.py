@@ -9,9 +9,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
 
+import os
+SAN = os.environ.get('SHENG_SLEEP_HOST_SANITIZER', 'address,undefined')
+
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'sheng-sleep-host'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=' + SAN,
                     str(PACKAGE / 'tests/sheng_sleep_host.c'), '-o', str(exe)], check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True)
 sys.stderr.write(result.stderr)
@@ -19,10 +22,20 @@ if result.returncode != 0:
     raise SystemExit('FAIL: sheng sleep host tests')
 print(result.stdout.strip())
 sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
-if 'armcpu_sleep_psci_control(1, 0x40000004u)' not in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to core-level 0x40000004u')
-if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must not default to cluster 0x41000044u (resets to fastboot on wake)')
+sleep_hdr = (PACKAGE / 'ShengSleep.h').read_text()
+if '#define SHENG_SLEEP_DEFAULT_PSCI_STATE 0x40000004u' not in sleep_hdr:
+    raise SystemExit('FAIL: ShengSleep.h must default platform-sleep-psci to core-level 0x40000004u')
+# The forbidden cluster state may appear only inside the explicit guard/blacklist, never as a default or PSCI arg.
+for bad in ('gStates[1] = 0x41000044u', 'SHENG_SLEEP_DEFAULT_PSCI_STATE 0x41000044u',
+            'armcpu_sleep_psci_control(1, 0x41000044u)', 'psci(SHENG_PSCI_CPU_SUSPEND, 0x41000044u)'):
+    if bad in sleep_src or bad in sleep_hdr:
+        raise SystemExit('FAIL: ShengSleep must not issue cluster 0x41000044u (resets to fastboot on wake): %r' % bad)
+for marker in ('#define SHENG_SLEEP_FORBIDDEN_CLUSTER 0x41000044u',
+               'sheng_sleep_state_forbidden', 'sheng_sleep_sanitize_states', 'safePsciState'):
+    if marker not in sleep_hdr and marker not in sleep_src:
+        raise SystemExit('FAIL: ShengSleep missing runtime guard for forbidden cluster state: %r' % marker)
+if 'SHENG_PSCI_SET_SUSPEND_MODE' not in sleep_hdr or 'gSuspendMode.enter' not in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must negotiate PSCI OS-initiated suspend mode')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce_gen('):
     raise SystemExit('FAIL: ShengSleep.cpp must call sheng_dp_sleep_quiesce() BEFORE sheng_display_standby_sleep_quiesce_gen()')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce()'):
@@ -85,6 +98,7 @@ static inline kern_return_t kernel_thread_start(thread_continue_t, void *, threa
 #pragma once
 #include <stdint.h>
 static inline int PE_parse_boot_argn(const char *, void *, int) { return 0; }
+static inline int PE_parse_boot_arg(const char *, void *, int) { return 0; }
 ''',
     'IOKit/pwr_mgt/RootDomain.h': r'''
 #pragma once
@@ -148,6 +162,9 @@ volatile int32_t native_buttons_stats[10] = {3};
 volatile int32_t native_keyboard_stats[17] = {7};
 int armcpu_sleep_register(const struct armcpu_sleep_board *) { return 0; }
 int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
+int armcpu_sleep_register_poll(int (*)(void), uint32_t) { return 0; }
+int armcpu_sleep_register_wait(int (*)(void)) { return 0; }
+uint32_t armcpu_sleep_wake_after(int, uint32_t) { return 0u; }
 int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
 void sheng_audio_sleep_quiesce(void) {}
@@ -168,6 +185,14 @@ int boot_reset_watchdog_sleep_suspend(void) { return 0; }
 void boot_reset_watchdog_sleep_resume(void) {}
 void sheng_power_policy_probe(void) {}
 void sheng_led_probe(void) {}
+void sheng_rpmh_sleep_format_status(char *buf, size_t cap) { snprintf(buf, cap, "off"); }
+int sheng_rpmh_sleep_init(void) { return 0; }
+int sheng_rpmh_sleep_votes_prepare(void) { return 0; }
+int sheng_rpmh_sleep_votes_write(void) { return 0; }
+void sheng_rpmh_sleep_votes_drop(void) {}
+void sheng_rpmh_next_wake(uint64_t) {}
+int sheng_ufs_park(uint32_t) { return 1; }
+int sheng_ufs_unpark(void) { return 1; }
 }
 
 static uint8_t gTlmmMem[SHENG_SLEEP_GPIO_COUNT * TB_GPIO_STRIDE];
@@ -325,7 +350,7 @@ uint32_t sheng_display_standby_wake_gen(void) { return gStrongFakeWakeGen; }
     exe = tmp_path / 'sheng-sleep-integration-host'
     subprocess.run(['c++', '-std=c++17', '-DXNU_TARGET_OS_OSX=1', '-Wall', '-Wextra', '-Werror',
                     '-Wno-unused-function', '-Wno-unused-variable', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-I', str(tmp_path), '-I', str(mock_inc),
+                    '-fsanitize=' + SAN, '-I', str(tmp_path), '-I', str(mock_inc),
                     '-I', str(PACKAGE), str(driver), str(strong_wake), '-o', str(exe)], check=True)
     res = subprocess.run([str(exe)], capture_output=True, text=True)
     sys.stderr.write(res.stderr)
