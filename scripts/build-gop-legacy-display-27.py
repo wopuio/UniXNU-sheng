@@ -1254,7 +1254,8 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
-            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
+            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengSleepPower.h', 'ShengSleepWake.h',
+            'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
@@ -1264,7 +1265,8 @@ sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
             'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h',
             'ShengSleep.cpp', 'ShengSleep.h', 'ShengSleepPlan.h', 'ShengSleepVotes.h', 'ShengSleepGuard.h',
-            'ShengSleepRpmh.cpp', 'ShengSleepRpmh.h', 'ShengUfsPark.cpp', 'ShengUfsPark.h', 'ShengUfsParkProto.h',
+            'ShengSleepRpmh.cpp', 'ShengSleepRpmh.h', 'ShengSleepRpmhCache.h',
+            'ShengUfsPark.cpp', 'ShengUfsPark.h', 'ShengUfsParkProto.h',
             'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
             'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if USE_UPSTREAM_QCOM_DEVAUTH:

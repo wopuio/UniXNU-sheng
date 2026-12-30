@@ -101,7 +101,13 @@ void sheng_sleep_format_status(char *buf, size_t cap);
 #define SHENG_SLEEP_ARMCPU_TIMER 2u
 #define SHENG_SLEEP_ARMCPU_STORM 3u
 
-enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower};
+// Wake sources claimed by ShengSleep.cpp. Lid and power keep their original numbers so existing
+// telemetry/host tests stay compatible; the extended P1-5 sources follow.
+enum sheng_wake_source {
+    ShengWakeNone, ShengWakeLid, ShengWakePower,
+    ShengWakeUsb, ShengWakeKeyboard, ShengWakeAlarm,
+};
+#define SHENG_SLEEP_WAKE_SOURCE_COUNT 6u
 
 static inline int sheng_sleep_pin_usable(uint32_t gpio)
 {
@@ -152,6 +158,9 @@ static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source
 {
     if (source == ShengWakeLid) return "lid";
     if (source == ShengWakePower) return "power";
+    if (source == ShengWakeUsb) return "usb";
+    if (source == ShengWakeKeyboard) return "keyboard";
+    if (source == ShengWakeAlarm) return "alarm";
     if (armcpu_reason == SHENG_SLEEP_ARMCPU_TIMER) return "timer";
     return armcpu_reason == SHENG_SLEEP_ARMCPU_STORM ? "storm" : "nothing";
 }

@@ -27,3 +27,5 @@ sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 sheng-tmp-dyld-initial-page-workaround.patch
 sheng-sleep-late-clients.patch
+sheng-sleep-time-compensation.patch
+sheng-sleep-external-power.patch

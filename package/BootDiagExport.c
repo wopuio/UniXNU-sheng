@@ -20,6 +20,7 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 extern void sheng_sleep_format_status(char *buf, size_t cap) __attribute__((weak_import));   // ShengSleep.cpp (extern "C")
+extern void sheng_sleep_format_wake(char *buf, size_t cap) __attribute__((weak_import));     // ShengSleep.cpp (extern "C")
 extern volatile int32_t sheng_deep_sleep_stats[8] __attribute__((weak_import));              // ShengSleep.cpp
 SYSCTL_DECL(_kern);
 // One-line deep-sleep status for staged C4/CL5/SS3 power testing (read with `sysctl -n kern.sheng.sleep_status`).
@@ -35,6 +36,17 @@ SYSCTL_NODE(_kern, OID_AUTO, sheng, CTLFLAG_RD | CTLFLAG_LOCKED, 0, "Xiaomi Pad 
 static const char d_sheng_sleep_status[] BDE_DC = "One-line deep-sleep status: stage, ready, depth, psci, votes, waits, refused, last_err, cut, mode";
 SYSCTL_PROC(_kern_sheng, OID_AUTO, sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sheng_sleep_status, "A",
             d_sheng_sleep_status);
+// P2-8: extended wake-source / PDC / time-compensation status.
+static int sheng_sleep_wake SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[256];
+  if (!&sheng_sleep_format_wake) return ENOENT;
+  sheng_sleep_format_wake(text, sizeof text);
+  return SYSCTL_OUT(req, text, strlen(text));
+}
+static const char d_sheng_sleep_wake[] BDE_DC = "Extended sleep wake sources, PDC arming, last wake reason and slept time";
+SYSCTL_PROC(_kern_sheng, OID_AUTO, sleep_wake, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sheng_sleep_wake, "A",
+            d_sheng_sleep_wake);
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,

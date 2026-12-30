@@ -1,0 +1,23 @@
+sheng: external power ends the low battery condition.
+Adapted from onepluspad-2pro-macos's pmrd-external-power-ends-the-low-battery-condition.patch.
+A power emergency sets lowBatteryCondition, asks for sleep, and only the end of that sleep
+clears it. If the sleep did not complete (e.g. a weak charger or a failed sleep after a
+low-battery emergency), every request to turn the display on was refused from then on,
+also with a charger connected: the tablet stayed dark until a forced restart. The condition
+now ends when external power arrives as well.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -9086,6 +9086,11 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+ 		acAdaptorConnected = (0 != (msg & kIOPMSetValue));
+ 		msg &= ~(kIOPMSetACAdaptorConnected | kIOPMSetValue);
+ 
++		if (acAdaptorConnected) {
++			// Its other end is the sleep it asks for, which may not have come.
++			lowBatteryCondition = false;
++		}
++
+ 		// Tell CPU PM
+ 		informCPUStateChange(kInformAC, !acAdaptorConnected);
+ 

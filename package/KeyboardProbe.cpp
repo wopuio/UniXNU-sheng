@@ -1277,3 +1277,16 @@ extern "C" void sheng_keyboard_probe(void) {
     if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(8, -12);
 }
+
+// P1-5: keyboard-cover wake status read by ShengSleep.cpp from the boot core with interrupts masked.
+// GPIO 62 is the WN8030 MCU's active-low interrupt (a key press); GPIO 56 is the cover status line.
+// Bit 0 = key/status asserted, bit 1 = status pin high. Returns -1 when the keyboard is not up.
+extern "C" int sheng_sleep_kbd_status(uint32_t *status) {
+    Keyboard *kb = gKb;
+    if (!status || !kb || !kb->pin[PinIrq].va) return -1;
+    uint32_t s = 0u;
+    if (!(rd32(pin(PinIrq), kIo) & 1u) || (rd32(pin(PinIrq), kIntrStatus) & 1u)) s |= 1u;
+    if (kb->pin[PinStatus].va && (rd32(pin(PinStatus), kIo) & 1u)) s |= 2u;
+    *status = s;
+    return 0;
+}

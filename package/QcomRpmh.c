@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "QcomRpmh.h"
+#include <string.h>
 
 static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)le16(p) | (uint32_t)le16(p + 2) << 16;}
@@ -38,6 +39,40 @@ int qcom_cmd_db_find(const uint8_t *db, size_t bytes, const char *name, QcomRpmh
         }
     }
     return QcomRpmhMissing;
+}
+
+int qcom_cmd_db_enumerate(const uint8_t *db, size_t bytes, QcomRpmhEntry *out, unsigned capacity)
+{
+    if (!db || (!out && capacity != 0u)) return QcomRpmhArgument;
+    if (bytes < 144 || le32(db + 4) != QCOM_CMD_DB_MAGIC) return QcomRpmhNoDb;
+    unsigned found = 0u;
+    for (unsigned s = 0; s < 8; ++s) {
+        const uint8_t *slave = db + 8 + 16 * s;
+        const uint16_t slave_id = le16(slave);
+        if (!slave_id) break;
+        const size_t heads = 144u + le16(slave + 2), data = 144u + le16(slave + 4), count = le16(slave + 6);
+        if (!fits(heads, count * 24, bytes)) return QcomRpmhCorrupt;
+        for (size_t e = 0; e < count; ++e) {
+            const uint8_t *entry = db + heads + 24 * e;
+            const uint32_t address = le32(entry + 16);
+            const size_t length = le16(entry + 20), at = data + le16(entry + 22);
+            if (!address || !fits(at, length, bytes)) return QcomRpmhCorrupt;
+            if (found < capacity) {
+                QcomRpmhEntry *dst = &out[found];
+                memcpy(dst->id, entry, 8);
+                dst->slave_id = slave_id;
+                dst->address = address;
+                dst->level_count = 0u;
+                for (size_t l = 0; l + 1 < length && dst->level_count < QCOM_RPMH_MAX_LEVELS; l += 2) {
+                    const uint16_t level = le16(db + at + l);
+                    if (dst->level_count && !level) break;  /* the list is zero padded */
+                    dst->levels[dst->level_count++] = level;
+                }
+            }
+            ++found;
+        }
+    }
+    return (int)found;
 }
 
 int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *index)

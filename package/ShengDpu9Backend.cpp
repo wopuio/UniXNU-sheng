@@ -1924,7 +1924,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // Preserve any unlatched stop/blank/present protection across restart: if hardware has
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
-    st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
+    st->refreshHz = (hz == 30u || hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
     st->started = true;
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
@@ -2525,7 +2525,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
     hwLock();
-    const bool ok = st->started && (hz == 60u || hz == 90u || hz == 120u || hz == 144u);
+    const bool ok = st->started && (hz == 30u || hz == 60u || hz == 90u || hz == 120u || hz == 144u);
     if (ok) st->refreshHz = hz;
     hwUnlock();
     return ok;
@@ -3364,5 +3364,20 @@ void sheng_dpu9_backend_probe(void) {
 
 const NativeDpuBackendOps *sheng_dpu9_backend_ops(void) {
     return gDpu9HwLock && gUbwcLock ? &gShengDpu9Ops : nullptr;
+}
+
+// P2-7: static 120 -> 30 Hz idle refresh reduction. The power-policy thread samples these two
+// accessors and only ever asks for a rate this backend accepts (30/60/90/120/144 Hz).
+extern "C" uint32_t sheng_disp_idle_frames(void) {
+    if (!gDpu9HwLock) return 0u;
+    hwLock();
+    const uint32_t n = gDpu9.presents;
+    hwUnlock();
+    return n;
+}
+
+extern "C" int sheng_disp_idle_refresh(uint32_t hz) {
+    if (!gDpu9HwLock) return -1;
+    return dpu9SetRefreshRate(&gDpu9, hz) ? 0 : -2;
 }
 }

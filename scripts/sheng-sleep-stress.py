@@ -56,7 +56,11 @@ def build_stages(dtb_report):
                for k, v in dtb_report.get('derived', {}).items()}
     args = dtb_report.get('boot_args', {})
     tcs = dtb_report.get('rsc', [])
-    tcs_args = [k for k in args if k.startswith(('sheng-sleep-tcs=', 'sheng-wake-tcs='))]
+    # Carry the full P1/P2 opt-ins derived from the live DTB (TCS sets, PDC pins,
+    # wake mask, max sleep) so each stage uses the same runtime configuration.
+    opt_in_prefixes = ('sheng-sleep-tcs=', 'sheng-wake-tcs=', 'sheng-sleep-tcs-sets=',
+                       'sheng-sleep-wake=', 'sheng-sleep-pdc-pins=', 'sheng-sleep-max=')
+    extra_args = [k for k in args if k.startswith(opt_in_prefixes)]
     base = ['platform-sleep=1']
     stages = []
     specs = [
@@ -70,7 +74,7 @@ def build_stages(dtb_report):
         states = [0, 0x40000004, derived.get('cl5') or 0, derived.get('ss3') or 0]
         states[depth] = word
         boot_args = base + ['platform-sleep-depth=%d' % depth,
-                            'platform-sleep-states=' + ','.join('%x' % v for v in states)] + tcs_args
+                            'platform-sleep-states=' + ','.join('%x' % v for v in states)] + extra_args
         stages.append({'depth': depth, 'name': name, 'psci': word, 'note': note,
                        'boot_args': boot_args, 'tcs': tcs[0] if tcs else None})
     return stages
@@ -201,6 +205,15 @@ def selftest():
     stages = build_stages(dtb)
     assert [s['depth'] for s in stages] == [1, 2, 3]
     assert 'platform-sleep-states=0,40000004,4100c344,200b354' in stages[2]['boot_args']
+    full = build_stages({'derived': {'c4': 0x40000004, 'cl5': 0x4100c344, 'ss3': None},
+                         'rsc': [], 'boot_args': {
+                             'sheng-sleep-tcs=3': '', 'sheng-wake-tcs=5': '',
+                             'sheng-sleep-tcs-sets=2': '', 'sheng-sleep-wake=0x1f': '',
+                             'sheng-sleep-pdc-pins=120100001': '', 'sheng-sleep-max=3600': ''}})
+    assert [s['depth'] for s in full] == [1, 2]
+    assert 'sheng-sleep-tcs-sets=2' in full[1]['boot_args']
+    assert 'sheng-sleep-pdc-pins=120100001' in full[1]['boot_args']
+    assert 'sheng-sleep-max=3600' in full[1]['boot_args']
     c4, cl5, ss3 = stages
 
     # C4: two clean rounds

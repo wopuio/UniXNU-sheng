@@ -5,6 +5,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -17,6 +19,14 @@
 
 #define SHENG_POWER_POLICY_IMPL 1
 #include "ShengPowerPolicy.h"
+#include "ShengSleepIdle.h"
+
+extern "C" uint32_t sheng_disp_idle_frames(void) __attribute__((weak_import));
+extern "C" int sheng_disp_idle_refresh(uint32_t hz) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
+extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
+extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
+extern "C" {extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));}
 
 extern "C" {
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
@@ -168,6 +178,36 @@ extern "C" void sheng_power_policy_set_ac(int connected) {
     if (was != now) __atomic_fetch_add(&sheng_power_policy_stats[3], 1, __ATOMIC_RELAXED);
 }
 
+// P2-7: static 120 -> 30 Hz idle refresh reduction. Runs only when the DPU backend exports the
+// frame/idle hooks and sheng-idle-hz is non-zero (default 30; 0 disables the policy).
+void idleRefreshThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "sheng idle refresh");
+    uint32_t idleHz = SHENG_IDLE_DROP_HZ, idleMs = SHENG_IDLE_DEFAULT_MS;
+    (void)PE_parse_boot_argn("sheng-idle-hz", &idleHz, sizeof idleHz);
+    (void)PE_parse_boot_argn("sheng-idle-ms", &idleMs, sizeof idleMs);
+    if (idleHz == 0u || !sheng_disp_idle_frames || !sheng_disp_idle_refresh) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    ShengIdleState s;
+    sheng_idle_init(&s, SHENG_IDLE_FULL_HZ, ns / 1000000u);
+    int32_t lastActivity = -1;
+    for (;;) {
+        IOSleep(2000);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        const uint64_t nowMs = ns / 1000000u;
+        int32_t activity = 0;
+        if (native_keyboard_stats) activity += __atomic_load_n(&native_keyboard_stats[5], __ATOMIC_ACQUIRE);
+        if (native_buttons_stats) activity += __atomic_load_n(&native_buttons_stats[2], __ATOMIC_ACQUIRE);
+        const uint64_t activityMs = activity != lastActivity ? nowMs : s.last_activity_ms;
+        lastActivity = activity;
+        const bool external = sheng_dp_is_active && sheng_dp_is_active();
+        const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+        const uint32_t hz = sheng_idle_decide(&s, sheng_disp_idle_frames(), nowMs, activityMs, true,
+                                              external, sleeping, idleMs, idleHz, SHENG_IDLE_FULL_HZ);
+        if (hz != 0u) (void)sheng_disp_idle_refresh(hz);
+    }
+}
+
 extern "C" void sheng_power_policy_probe(void) {
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&sheng_power_policy_stats[0], &expected, 1, false,
@@ -180,6 +220,10 @@ extern "C" void sheng_power_policy_probe(void) {
         thread_deallocate(thread);
     } else {
         sheng_power_policy_stats[0] = -2;
+    }
+    thread_t idleThread = nullptr;
+    if (kernel_thread_start(idleRefreshThread, nullptr, &idleThread) == KERN_SUCCESS) {
+        thread_deallocate(idleThread);
     }
 #else
     sheng_power_policy_stats[0] = 2;

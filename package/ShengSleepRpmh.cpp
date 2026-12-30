@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// sheng's RPMh sleep/wake TCS binding: the hardware half of ShengSleepVotes.h.
+// sheng's RPMh sleep/wake TCS binding: the hardware half of ShengSleepVotes.h and ShengSleepRpmhCache.h.
 //
 // All addresses are the board's own, already used by CpuFreqProbe.cpp / AdspProbe.cpp / VideoProbe.cpp:
 //   apps RSC DRV 2 at 0x17a20000, TCS block at +0xd00, cmd-db at 0x81c60000 (128 KiB).
-// Nothing is hard-coded from another SoC: every resource address is looked up in the live cmd-db, and the wake value of every
-// vote is the AP's last active vote read back from the RSC TCS registers (the same rule as OPPO's wakeAsBefore()). A resource
-// whose wake value cannot be confirmed is left out, so a sleep can never drop a rail that might not come back.
+// Nothing is hard-coded from another SoC: every resource comes from the live cmd-db, and BCM boot-chain
+// residue is harvested from the ACTIVE TCSes before this kernel's first transfer (matching Linux
+// icc_sync_state / bcm-voter.c and onepluspad-2pro-macos's boot-chain BCM withdrawal).
 //
 // Entry points (all called by ShengSleep.cpp on the boot core with interrupts masked):
-//   sheng_rpmh_sleep_init()             map cmd-db/RSC, read layout and optional boot-arg overrides
-//   sheng_rpmh_sleep_votes_prepare()    build the sleep/wake table from the live cmd-db and active TCS votes
+//   sheng_rpmh_sleep_init()             map cmd-db/RSC, seed the unified cache, harvest boot votes
+//   sheng_rpmh_sleep_votes_prepare()    refresh the cache from active TCSes and build the sleep/wake table
 //   sheng_rpmh_sleep_votes_write()      write the sleep/wake sets (returns the number of votes, <= 0 on refusal)
-//   sheng_rpmh_sleep_votes_drop()       disable the sleep/wake sets on wake
+//   sheng_rpmh_sleep_votes_drop()       disable the sleep/wake sets on wake, restore xo.lvl (clk_rpmh)
 //   sheng_rpmh_sleep_vote_count()       how many votes the last prepare() built
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -20,7 +20,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "QcomRpmh.h"
-#include "ShengSleepVotes.h"
+#include "ShengSleepRpmhCache.h"
 
 extern "C" {
 #include "ShengSleepRpmh.h"
@@ -32,21 +32,7 @@ constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;   // Cpu
 constexpr uint64_t kRscBase = 0x17a20000ULL, kRscSize = 0x10000ULL;       // CpuFreqProbe.cpp:114
 constexpr uint32_t kRscTcsOffset = 0xd00u;                                // CpuFreqProbe.cpp:115
 constexpr unsigned kActiveTcsMax = 3u;                                    // CpuFreqProbe.cpp:116 uses TCS 2
-
-// Resources that decide whether the SoC reaches its deepest state. The bus nodes keep a wake vote (kVoteNone means "no vote"
-// only while asleep); rails go to 0 while asleep and come back to their last active level on wake.
-// OPPO's note applies here too: mmcx.lvl and cx.lvl are the two that decide -- but only after the display is cold-saved.
-// sheng has not ported Opd2515DispCold.cpp yet: collapsing MMCX wipes the DPU/LM0/LM1 blend stages and panel state, and a
-// wake would leave the display dead or hang on first access. So mmcx.lvl is deliberately EXCLUDED from the sleep rail table
-// (MMCX stays powered through sleep); re-add it only once display cold-save/restore is in place and verified on hardware.
-constexpr const char *kBusResources[] = {
-    "MC0", "SH0", "MM0", "SN0", "SN2", "SN3", "SN4", "SN5", "SN1", "MM1", "IP0", "CO0",
-    "QUP0", "QUP1", "QUP2", "QUP3", "CN0", "CN1", "SH1", "ACV"
-};
-constexpr const char *kRailResources[] = {
-    "xo.lvl", "mx.lvl", "mxc.lvl", "cx.lvl", "lcx.lvl", "lmx.lvl",
-    "C1A_E0", "C8A_E0", "C11A_E0"
-};
+constexpr uint32_t kMaxCmdDbEntries = 256u;
 
 uint8_t *gDb = nullptr;
 uintptr_t gRsc = 0;
@@ -54,9 +40,12 @@ QcomRscLayout gLayout = {};
 sheng_votes::TcsConfig gTcs = sheng_votes::kDefaultTcs;
 sheng_votes::Memory gMemory;
 sheng_votes::Table gTable;
+sheng_rpmh::Cache gCache;
 int gReady = 0;
 int gVoteCount = -1;
 uint32_t gLastWakeTicksLo = 0, gLastWakeTicksHi = 0;
+// TCS snapshot read back after the last write, for diagnostics (P2-8).
+uint32_t gSnapSleep = 0u, gSnapWake = 0u, gSnapBootWords = 0u, gSnapWithdrawn = 0u;
 
 inline uint32_t rd32(uintptr_t base, uint32_t off) {
     return *(volatile uint32_t *)(base + off);
@@ -72,37 +61,86 @@ struct Io {
     void wr(uint32_t off, uint32_t val) {wr32(base, off, val);}
 };
 
-// Read back the last active vote programmed into each of the AP's active TCSs. An active command is MSGID_WRITE_RESPONSE with
-// a 32-bit address in cmd_addr and the vote in cmd_data; the RSC keeps the registers after the request completes.
+// Read the last word of every ACTIVE TCS command, including completed transfers whose CMD_ENABLE was cleared.
+// RPMh keeps the DRV's last vote, so a completed boot-chain transfer is still in force while the CPUs sleep.
 void collectActiveVotes() {
     gMemory = sheng_votes::Memory();
-    for (unsigned t = 0u; t < kActiveTcsMax; ++t) {
-        if (t >= gTcs.active_sets) break;
+    for (unsigned t = 0u; t < kActiveTcsMax && t < gTcs.active_sets; ++t) {
         const uint32_t base = gLayout.tcs_stride * t;
-        if (rd32(gRsc + kRscTcsOffset, base + gLayout.cmd_enable) == 0u) continue;
-        unsigned count = 0u;
-        for (unsigned c = 0u; c < 4u; ++c) {
+        for (unsigned c = 0u; c < gTcs.per_set; ++c) {
             const uint32_t cmd = base + gLayout.cmd_stride * c;
-            if (rd32(gRsc + kRscTcsOffset, cmd + gLayout.cmd_msgid) == 0u) break;
             const uint32_t addr = rd32(gRsc + kRscTcsOffset, cmd + gLayout.cmd_addr);
             const uint32_t val = rd32(gRsc + kRscTcsOffset, cmd + gLayout.cmd_data);
-            if ((addr >> 16) == sheng_votes::kKindRail || (addr >> 16) == sheng_votes::kKindBus) {
-                gMemory.note(addr, val);
-            }
-            ++count;
+            if (!addr) continue;
+            const uint32_t kind = addr >> 16;
+            if (kind != sheng_votes::kKindRail && kind != sheng_votes::kKindBus) continue;
+            gMemory.note(addr, val);
+            (void)sheng_rpmh::updateActiveVote(gCache, addr, val);
         }
-        (void)count;
     }
     gMemory.boot = gMemory.count;
 }
 
-bool resourceAddress(const char *name, uint32_t *addr) {
-    QcomRpmhResource r = {};
-    if (qcom_cmd_db_find(gDb, kCmdDbSize, name, &r) != QcomRpmhOk || !r.address) return false;
-    *addr = r.address;
-    return true;
+// Harvest boot-chain BCM votes only, before this kernel writes its first active TCS command.
+void harvestBootWords() {
+    for (unsigned t = 0u; t < kActiveTcsMax && t < gTcs.active_sets; ++t) {
+        const uint32_t base = gLayout.tcs_stride * t;
+        for (unsigned c = 0u; c < gTcs.per_set; ++c) {
+            const uint32_t cmd = base + gLayout.cmd_stride * c;
+            const uint32_t addr = rd32(gRsc + kRscTcsOffset, cmd + gLayout.cmd_addr);
+            const uint32_t val = rd32(gRsc + kRscTcsOffset, cmd + gLayout.cmd_data);
+            if (addr && (addr >> 16) == sheng_rpmh::kSlvBcm) {
+                (void)sheng_rpmh::seedBootWord(gCache, addr, val);
+            }
+        }
+    }
+    gSnapBootWords = gCache.boot_words;
+    gSnapWithdrawn = gCache.withdrawn_bcms;
 }
 
+// Append a comma-separated list of cache entries satisfying pred, bounded so an XNU IOLog line never
+// exceeds SERIAL_CONS_BUF_SIZE - 2 (254 bytes).
+template <typename Pred> size_t appendNames(char *buf, size_t cap, size_t pos, Pred pred) {
+    for (uint32_t i = 0u; i < gCache.count; ++i) {
+        const sheng_rpmh::Entry &e = gCache.e[i];
+        if (!pred(e)) continue;
+        if (pos + strlen(e.name) + 3u >= cap) break;
+        if (pos > 0u) buf[pos++] = ',', buf[pos++] = ' ';
+        const size_t n = strlen(e.name);
+        memcpy(buf + pos, e.name, n);
+        pos += n;
+    }
+    buf[pos] = '\0';
+    return pos;
+}
+
+// One active-only AMC transfer (used only by sheng_rpmh_sleep_votes_drop for xo.lvl after sleep/wake TCS off).
+int activeWrite(uint32_t addr, uint32_t val) {
+    uint32_t addresses[1] = {addr}, values[1] = {val};
+    QcomRpmhWrite writes[12] = {};
+    const unsigned n = qcom_rpmh_active_request(&gLayout, 0u, addresses, values, 1u, writes, 12u);
+    if (!n) return -1;
+    const uintptr_t tcs = gRsc + kRscTcsOffset;
+    for (unsigned i = 0u; i < n; ++i) wr32(tcs, writes[i].offset, writes[i].value);
+    uint64_t spins = 0;
+    while ((rd32(tcs, gLayout.status) & 1u) == 0u && ++spins < 200000u) {}
+    if ((rd32(tcs, gLayout.status) & 1u) == 0u) return -2;
+    wr32(tcs, gLayout.irq_clear, 1u);
+    wr32(tcs, gLayout.control, 0u);
+    wr32(tcs, gLayout.cmd_enable, 0u);
+    barrier();
+    return 0;
+}
+
+void captureSnap() {
+    gSnapSleep = 0u;
+    gSnapWake = 0u;
+    for (uint32_t t = gTcs.sleep_set; t < gTcs.wake_set + gTcs.sets_each; ++t) {
+        const uint32_t on = rd32(gRsc + kRscTcsOffset, gLayout.tcs_stride * t + gLayout.cmd_enable);
+        if (t < gTcs.wake_set) gSnapSleep += on ? 1u : 0u;
+        else gSnapWake += on ? 1u : 0u;
+    }
+}
 }  // namespace
 
 extern "C" int sheng_rpmh_sleep_init(void) {
@@ -148,51 +186,50 @@ extern "C" int sheng_rpmh_sleep_init(void) {
             gTcs.sets_each = setsEach;
         }
     }
+    static QcomRpmhEntry entries[kMaxCmdDbEntries];
+    const int total = qcom_cmd_db_enumerate(gDb, kCmdDbSize, entries, kMaxCmdDbEntries);
+    if (total <= 0) return -4;
+    const uint32_t cached = sheng_rpmh::seed(gCache, entries,
+                                             total > static_cast<int>(kMaxCmdDbEntries) ? kMaxCmdDbEntries : static_cast<uint32_t>(total));
+    // Boot-chain harvest must happen before the first transfer of this kernel.
+    harvestBootWords();
     gReady = 1;
-    IOLog("sheng sleep: rpmh ready (cmd-db %llx, rsc drv %x, sleep tcs %u/%u wake tcs %u/%u)\n",
-          (unsigned long long)kCmdDbBase, rd32(gRsc, 0), gTcs.sleep_set, gTcs.sleep_set + gTcs.sets_each - 1u,
-          gTcs.wake_set, gTcs.wake_set + gTcs.sets_each - 1u);
+    IOLog("sheng sleep: rpmh ready (cmd-db %llx, rsc drv %x, %u entries, sleep tcs %u/%u wake tcs %u/%u)\n",
+          (unsigned long long)kCmdDbBase, rd32(gRsc, 0), cached, gTcs.sleep_set,
+          gTcs.sleep_set + gTcs.sets_each - 1u, gTcs.wake_set, gTcs.wake_set + gTcs.sets_each - 1u);
+    char line[254] = {0};
+    size_t p = snprintf(line, sizeof line, "sheng sleep: rpmh boot bus votes (%u, 0 asleep, restored at wake): ",
+                        gCache.boot_words);
+    if (p < sizeof line - 1u) {
+        appendNames(line, sizeof line, p, [](const sheng_rpmh::Entry &e) { return e.boot_word; });
+        IOLog("%s\n", line);
+    }
+    p = snprintf(line, sizeof line, "sheng sleep: rpmh unused HLOS BCMs (%u, 0 asleep and awake): ",
+                 gCache.withdrawn_bcms > gCache.boot_words ? gCache.withdrawn_bcms - gCache.boot_words : 0u);
+    if (p < sizeof line - 1u) {
+        appendNames(line, sizeof line, p, [](const sheng_rpmh::Entry &e) {
+            return e.bcm_withdraw && !e.has_wake;
+        });
+        IOLog("%s\n", line);
+    }
     return 0;
 }
 
 extern "C" int sheng_rpmh_sleep_votes_prepare(void) {
     if (!gReady) return -1;
     collectActiveVotes();
-    gTable = sheng_votes::Table();
-    // Bus nodes: asleep at kVoteNone (0x40000000); wake to the last active vote if known.
-    for (const char *name : kBusResources) {
-        uint32_t addr = 0;
-        if (!resourceAddress(name, &addr)) continue;
-        if (gTable.add(addr, QCOM_RPMH_VOTE_NONE, QCOM_RPMH_VOTE_NONE) < 0) return -2;
-    }
-    // Rails: asleep at 0 (colapsed); wake to the last active vote if known.
-    for (const char *name : kRailResources) {
-        uint32_t addr = 0;
-        if (!resourceAddress(name, &addr)) continue;
-        if (gTable.add(addr, 0u, 0u) < 0) return -3;
-    }
-    const uint32_t known = gTable.wakeAsBefore(gMemory);
-    if (known == 0u) {   // nothing can be restored safely: do not sleep on the rails at all
+    const uint32_t cap = gTcs.sets_each * gTcs.per_set;
+    const uint32_t n = sheng_rpmh::buildPlan(gCache, gTable, cap);
+    // Refuse sleep when no rail has a confirmed wake value (nothing safe to collapse).
+    bool hasRail = false;
+    for (uint32_t i = 0u; i < gTable.count; ++i)
+        if ((gTable.v[i].addr >> 16) == sheng_rpmh::kSlvArc) hasRail = true;
+    if (!hasRail) {
         gTable = sheng_votes::Table();
         gVoteCount = 0;
         return -4;
     }
-    // Keep only votes with a confirmed wake value.
-    sheng_votes::Table safe = {};
-    for (uint32_t i = 0u; i < gTable.count; ++i) {
-        const auto &v = gTable.v[i];
-        const bool bus = (v.addr >> 16) == sheng_votes::kKindBus;
-        bool has = false;
-        for (uint32_t k = 0u; k < gMemory.count; ++k) {
-            if (gMemory.v[k].addr == v.addr && (!bus || (gMemory.v[k].val & sheng_votes::kBcmValidBit) != 0u)) {
-                has = true;
-                break;
-            }
-        }
-        if (has) (void)safe.add(v.addr, v.sleep, v.wake);
-    }
-    gTable = safe;
-    gVoteCount = static_cast<int>(gTable.count);
+    gVoteCount = static_cast<int>(n);
     return gVoteCount;
 }
 
@@ -201,7 +238,11 @@ extern "C" int sheng_rpmh_sleep_votes_write(void) {
     Io io = {gRsc + kRscTcsOffset};
     const int rc = sheng_votes::setsWrite(io, gLayout, gTcs, gTable);
     barrier();
-    if (rc > 0) IOLog("sheng sleep: %d rpmh sleep/wake votes written\n", rc);
+    if (rc > 0) {
+        captureSnap();
+        IOLog("sheng sleep: %d rpmh sleep/wake votes written (boot=%u withdrawn=%u tcs=%u/%u)\n",
+              rc, gSnapBootWords, gSnapWithdrawn, gSnapSleep, gSnapWake);
+    }
     return rc;
 }
 
@@ -211,17 +252,26 @@ extern "C" void sheng_rpmh_sleep_votes_drop(void) {
     sheng_votes::setsOff(io, gLayout, gTcs);
     barrier();
     gVoteCount = -1;
+    // Linux clk_rpmh votes xo.lvl on at every wake so PDC/RTC/SPMI stay supplied after CX collapse.
+    const uint32_t xo = sheng_rpmh::xoWakeRestore(gCache);
+    if (xo != 0u) {
+        const sheng_rpmh::Entry *e = sheng_rpmh::findByName(gCache, "xo.lvl");
+        if (e && activeWrite(e->addr, xo) == 0) ++gCache.xo_restores;
+    }
 }
 
 extern "C" int sheng_rpmh_sleep_vote_count(void) {return gVoteCount;}
-
 extern "C" void sheng_rpmh_next_wake(uint64_t ticks) {
     gLastWakeTicksLo = static_cast<uint32_t>(ticks);
     gLastWakeTicksHi = static_cast<uint32_t>(ticks >> 32);
 }
-
+extern "C" int sheng_rpmh_proxy_arc(uint32_t voter, uint32_t addr, uint32_t level) {
+    if (!gReady) return -1;
+    return sheng_rpmh::setProxy(gCache, voter, addr, level) ? 0 : -2;
+}
 extern "C" void sheng_rpmh_sleep_format_status(char *buf, size_t cap) {
-    snprintf(buf, cap, "ready=%d votes=%d tcs=%u/%u wake=%u/%u next_wake=%u%08x",
+    snprintf(buf, cap, "ready=%d votes=%d tcs=%u/%u wake=%u/%u boot=%u withdrawn=%u xo=%u snap=%u/%u next_wake=%u%08x",
              gReady, gVoteCount, gTcs.sleep_set, gTcs.sleep_set + gTcs.sets_each - 1u,
-             gTcs.wake_set, gTcs.wake_set + gTcs.sets_each - 1u, gLastWakeTicksHi, gLastWakeTicksLo);
+             gTcs.wake_set, gTcs.wake_set + gTcs.sets_each - 1u, gSnapBootWords, gSnapWithdrawn,
+             gCache.xo_restores, gSnapSleep, gSnapWake, gLastWakeTicksHi, gLastWakeTicksLo);
 }

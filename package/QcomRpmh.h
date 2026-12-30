@@ -25,11 +25,24 @@ typedef struct {
     unsigned level_count;
 } QcomRpmhResource;
 
+/* One entry of the command database, with its slave type (3 = ARC/rail, 5 = BCM/bus) for a full sleep/wake cache. */
+typedef struct {
+    uint8_t id[8];
+    uint16_t slave_id;
+    uint32_t address;
+    uint16_t levels[QCOM_RPMH_MAX_LEVELS];
+    unsigned level_count;
+} QcomRpmhEntry;
+
 enum {QcomRpmhOk = 0, QcomRpmhNoDb = -1, QcomRpmhMissing = -2, QcomRpmhCorrupt = -3, QcomRpmhNoLevel = -4, QcomRpmhArgument = -5};
 
 /* Looks name (up to 8 characters) up in a copy of the command database; levels are the ARC's voltage levels (aux data) when it has
  * them. */
 int qcom_cmd_db_find(const uint8_t *db, size_t bytes, const char *name, QcomRpmhResource *out);
+/* Walks every slave record of the command database, filling up to capacity entries. Returns the total number of entries found
+ * (which may exceed capacity), or one of the QcomRpmh errors. Used to build the unified sleep/wake cache instead of a fixed
+ * resource list, so BCMs the boot chain voted for and left standing are withdrawn too. */
+int qcom_cmd_db_enumerate(const uint8_t *db, size_t bytes, QcomRpmhEntry *out, unsigned capacity);
 /* The ARC level index for a request of at least level (the highest index when level is above all of them; 0 turns the vote off). */
 int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *index);
 

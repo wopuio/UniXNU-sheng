@@ -1,0 +1,97 @@
+sheng: compensate mach_absolute_time() and the calendar for platform sleep.
+Adapted from onepluspad-2pro-macos's sm8750_pm_add_slept / clock_wakeup_calendar_legacy hook.
+The architected counter runs through the suspend, so on wake the base timebase is moved
+forward by the elapsed sleep (mach_absolute_time() resumes where it stopped, as on a Mac).
+clock_wakeup_calendar_legacy() then gets the calendar plus that same elapsed time, once per
+wake, instead of asking the platform RTC (which does not count the suspend).
+
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -69,2 +69,3 @@
+ osfmk/arm64/machine_routines.c		standard
++osfmk/arm64/sheng_sleep_time.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1294,6 +1294,13 @@ clock_wakeup_calendar_legacy(void)
+ 		/*
+ 		 * Get UTC time and corresponding sys time
+ 		 */
++		/*
++		 * sheng: after a platform sleep the architected counter ran through it, but
++		 * mach_absolute_time() was moved back by the elapsed time (as on a Mac).
++		 * Advance the calendar by that same time rather than asking the platform RTC.
++		 */
++		extern bool sheng_sleep_take_wake_utc(unsigned long *secs, unsigned int *usecs);
++		if (!sheng_sleep_take_wake_utc(&wake_sec, &wake_usec))
+ 		PEGetUTCTimeOfDay(&wake_sec, &wake_usec);
+ 		wake_abs = mach_absolute_time();
+ 		absolutetime_to_microtime(wake_abs, &wake_sys_sec, &wake_sys_usec);
+diff --git a/osfmk/arm64/sheng_sleep_time.c b/osfmk/arm64/sheng_sleep_time.c
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/sheng_sleep_time.c
+@@ -0,0 +1,61 @@
++/*
++ * sheng: sleep time compensation for the platform sleep path (boot-arg platform-sleep=1).
++ *
++ * mach_absolute_time() does not count platform sleep (as on a Mac), while the calendar must
++ * advance by the elapsed wall time. The board calls sheng_sleep_note_slept(ns) once after each
++ * wake: the Mach timebase moves forward by ns, and clock_wakeup_calendar_legacy() consumes the
++ * same ns once to build the wake UTC time.
++ */
++#include <stdbool.h>
++#include <stdint.h>
++#include <kern/clock.h>
++#include <kern/cpu_number.h>
++#include <kern/processor.h>
++#include <arm/cpu_data_internal.h>
++#include <arm/machine_routines.h>
++#include <arm/rtclock.h>
++#include <machine/atomic.h>
++
++static uint64_t sheng_slept_ns_pending;
++
++void
++sheng_sleep_note_slept(uint64_t ns)
++{
++	uint64_t slept_abs = 0;
++	uint64_t now_abs = mach_absolute_time();
++
++	if (ns == 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime(ns, &slept_abs);
++	if (slept_abs == 0) {
++		return;
++	}
++	rtclock_base_abstime = now_abs - slept_abs - ml_get_hwclock();
++	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *c = cpu_datap(cpu);
++		if (c != NULL) {
++			c->cpu_base_timebase = rtclock_base_abstime;
++		}
++	}
++	commpage_update_timebase();
++	timer_resync_deadlines();
++	os_atomic_store(&sheng_slept_ns_pending, ns, relaxed);
++}
++
++bool
++sheng_sleep_take_wake_utc(unsigned long *secs, unsigned int *usecs)
++{
++	uint64_t ns = os_atomic_load(&sheng_slept_ns_pending, relaxed);
++	if (ns == 0) {
++		return false;
++	}
++	os_atomic_store(&sheng_slept_ns_pending, 0, relaxed);
++	clock_sec_t s = 0;
++	clock_usec_t us = 0;
++	clock_get_calendar_microtime(&s, &us);   /* calendar as mach_absolute_time() has it, sleep not counted */
++	uint64_t total_us = (uint64_t)us + (ns / 1000) % 1000000;
++	*secs = s + (unsigned long)(ns / 1000000000ULL) + (unsigned long)(total_us / 1000000);
++	*usecs = (unsigned int)(total_us % 1000000);
++	return true;
++}

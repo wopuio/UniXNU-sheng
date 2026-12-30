@@ -9,6 +9,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include "ShengPowerBus.h"
 #include "ShengUfsPark.h"
 #include "ShengUfsParkProto.h"
 
@@ -53,7 +54,12 @@ volatile uint8_t *mapDevice(uint64_t phys, uint32_t size) {
 extern "C" int sheng_ufs_park_init(void) {
     if (!gHc) gHc = mapDevice(kHcPhys, 0x3000u);
     if (!gGcc) gGcc = mapDevice(kGccPhys, 0x1000u);
-    return gHc && gGcc ? 0 : -1;
+    if (!gHc || !gGcc) return -1;
+    // P2-7: UFS Auto-Hibern8 after 150 ms idle (same as Linux / op2pro), when the controller advertises
+    // CAP.AHIT (bit 23). park()/unpark() save and restore AHIT across the sleep link hibernation.
+    if (rd(gHc, 0x00u) & SHENG_UFS_CAP_AUTOH8_BIT)
+        wr(gHc, sheng_ufs_park_proto::kAhit, sheng_ufs_ahit_encode_ms(150u));
+    return 0;
 }
 
 extern "C" void sheng_ufs_park_before_wake(void (*fn)(void)) { gBeforeWake = fn; }

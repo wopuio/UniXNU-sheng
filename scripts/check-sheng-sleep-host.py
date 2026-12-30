@@ -52,6 +52,7 @@ MOCK_HEADERS = {
     'IOKit/IOLib.h': r'''
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
 typedef int IOReturn;
 typedef uint32_t natural_t;
 typedef uint32_t IOOptionBits;
@@ -93,7 +94,13 @@ static inline void thread_set_thread_name(thread_t, const char *) {}
 static inline void thread_deallocate(thread_t) {}
 static inline kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *) { return KERN_SUCCESS; }
 ''',
-    'kern/clock.h': '#pragma once\n',
+    'kern/clock.h': r'''
+#pragma once
+#include <stdint.h>
+typedef unsigned long clock_sec_t;
+typedef unsigned int clock_usec_t;
+static inline void clock_get_calendar_microtime(clock_sec_t *, clock_usec_t *) {}
+''',
     'pexpert/pexpert.h': r'''
 #pragma once
 #include <stdint.h>

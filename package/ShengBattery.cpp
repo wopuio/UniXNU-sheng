@@ -37,9 +37,11 @@ extern "C" {
 #include "ShengChargeAuth.h"
 #include "ShengChargeThermal.h"
 #include "ShengPowerPolicy.h"
+#include "ShengSleepPower.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 }
+#include "ShengSleepWake.h"
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
@@ -864,7 +866,11 @@ class ShengBattery : public IOPMPowerSource {
             const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
             const int panelOff = (&native_legacy_panel_off &&
                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
-            if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
+            // P1-6: a charger arriving during a low-battery condition ends it and needs the system up
+            // to re-evaluate the adapter (mirrors IOPMrootDomain's lowBatteryCondition clear on AC).
+            const int32_t pct = __atomic_load_n(&native_battery_stats[1], __ATOMIC_ACQUIRE);
+            const bool lowBattery = pct >= 0 && pct < 10;
+            if (sheng_sleep_power_user_active(change, wakeOnAc, panelOff, lowBattery)) {
                 if (IOPMrootDomain *root = IOService::getPMRootDomain())
                     root->requestUserActive(this, change == BmPowerConnected ? "sheng power connected" : "sheng power disconnected");
                 IOLog("sheng battery: power %s, user activity requested\n", change == BmPowerConnected ? "connected" : "disconnected");
@@ -1203,4 +1209,19 @@ extern "C" void sheng_battery_pan_reenable(void) {
     __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// P1-5: Type-C power state for the sleep wake source, synthesized from the battery manager's already
+// published AC/USB-online readings (ShengSleepWake.h SHENG_TYPEC_* bits). The tablet only sinks on
+// sheng's port, so SHENG_TYPEC_SOURCE / the power-out wake are left clear; a charger attach/detach
+// is enough to wake charging policy. Returns 0 on success, -1 when no charger reading exists yet.
+extern "C" int sheng_sleep_typec_misc(uint8_t *misc) {
+    if (!misc) return -1;
+    const int32_t external = __atomic_load_n(&sheng_battery_ac_connected, __ATOMIC_ACQUIRE);
+    const int32_t online = __atomic_load_n(&native_charger_stats[0], __ATOMIC_ACQUIRE);
+    if (external < 0 && online < 0) return -1;
+    const bool attached = external == 1 || (external < 0 && online > 0);
+    *misc = static_cast<uint8_t>((attached ? SHENG_TYPEC_ATTACHED : 0u) |
+                                 (attached && (external == 1 || online > 0) ? SHENG_TYPEC_VBUS : 0u));
+    return 0;
 }

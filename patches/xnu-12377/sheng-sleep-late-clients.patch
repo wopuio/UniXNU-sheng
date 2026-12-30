@@ -41,7 +41,7 @@ diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
  			} else {
  				// Non root domain clients
  				char id[30];
-@@ -6309,6 +6317,16 @@ void
+@@ -6309,5 +6317,15 @@ void
  IOService::cleanClientResponses( bool logErrors )
  {
  	if (logErrors && fResponseArray) {

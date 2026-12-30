@@ -28,6 +28,7 @@ extern "C" {
 #include "ShengPowerPolicy.h"
 #include "ShengSleepPlan.h"
 #include "ShengSleepRpmh.h"
+#include "ShengSleepWake.h"
 #include "ShengUfsPark.h"
 
 // ArmCpuSleep.h's layout, declared here: the board does not build against the driver's headers.
@@ -79,6 +80,16 @@ extern "C" int sheng_video_sleep(int rest) __attribute__((weak_import));
 extern "C" int sheng_video_powered(void) __attribute__((weak_import));
 extern "C" void sheng_video_slept(void) __attribute__((weak_import));
 extern "C" int sheng_ufs_park_init(void) __attribute__((weak_import));
+// P1-5 / P1-6 extended wake sources: charger PMIC Type-C status (ShengBattery.cpp), keyboard cover
+// status line (KeyboardProbe.cpp), ArmCpu SPI attach/enable for PDC wake lines, and XNU time compensation.
+extern "C" int sheng_sleep_typec_misc(uint8_t *misc) __attribute__((weak_import));
+extern "C" int sheng_sleep_kbd_status(uint32_t *status) __attribute__((weak_import));
+extern "C" int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *ctx,
+                                 uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+// XNU patch sheng-sleep-time-compensation.patch: back-step mach_absolute_time() and hand the elapsed
+// wall time to clock_wakeup_calendar_legacy() on the next wake.
+extern "C" void sheng_sleep_note_slept(uint64_t ns) __attribute__((weak_import));
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -102,6 +113,7 @@ volatile uint32_t gSleepGenSeq;
 #endif
 volatile uint64_t gSleepGenState;
 volatile uint32_t gLidLatestClosed;
+volatile uint32_t gAlarmUtc;   // wall-clock second of a scheduled wake (pmset / wake-by-date), 0 none
 
 // ---- Deep sleep state and PSCI OSI negotiation (ShengSleepPlan.h) ----
 // Depth 0 WFI, 1 C4 (0x40000004, core power-down), 2 CL5, 3 SS3. Unknown state words default to 0 (WFI), so a
@@ -175,6 +187,12 @@ uint32_t nextSleepGen() {
 #endif
 }  // namespace
 
+// A scheduled wake (pmset / wake-by-date), a wall-clock second (0 none). Served by the earlier of it
+// and sheng-sleep-max via armcpu_sleep_wake_after() at kIOMessageSystemWillSleep.
+extern "C" void sheng_sleep_alarm(uint32_t utc) {
+    __atomic_store_n(&gAlarmUtc, utc, __ATOMIC_RELEASE);
+}
+
 extern "C" void sheng_sleep_note_lid_state(bool closed) {
     // Record generation-scoped wake intent atomically without mutating PM-owned sheng_system_sleeping.
     __atomic_store_n(&gLidLatestClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
@@ -206,12 +224,30 @@ uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
 volatile int gSource;   // sheng_wake_source of the last wake
-const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
+
+// ---- P1-5 extended wake sources & PDC arming ----
+// SM8550 PDC v3.2 (pdc@b220000, spi_cfg@174000f0, Linux sm8550.dtsi qcom,pdc-ranges).
+// INTIDs are derived from the live DTB's qcom,pdc-ranges by sheng_sleep_pdc_pin_to_intid(); boot-arg
+// sheng-sleep-pdc-pins=<hall*1000000+kbd*1000+spmi> supplies the board's pin numbers (0 disables a
+// line). Only lines actually attached to the PDC are entered in kWakeSpis and armed through ArmCpu SPIs.
+IOMemoryMap *gPdcMap;
+uintptr_t gPdc;
+volatile uint32_t gPdcVersion;
+uint32_t gWakeSpis[8] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
+uint32_t gWakeSpiCount = 2u;
+uint32_t gPdcHallPin, gPdcKbdPin, gPdcSpmiPin;
+uint32_t gPdcHallIntid, gPdcKbdIntid, gPdcSpmiIntid;
+uint32_t gPdcAttached, gPdcArmed, gWakeWant = 0x1fu;   // lid, power, keyboard, USB-C power, scheduled alarm
+sheng_wake::UsbPower gUsbBefore = {false, false};
+volatile uint32_t gSleepMaxS;  // boot-arg sheng-sleep-max (0 never)
+uint64_t gSleptNs;             // measured sleep duration for time compensation
 
 volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
     return reinterpret_cast<volatile uint32_t *>(gTlmm + static_cast<uintptr_t>(gpio) * TB_GPIO_STRIDE + offset);
 }
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
+uint32_t rd32(uintptr_t base, uint32_t off) {return *(volatile uint32_t *)(base + off);}
+void wr32(uintptr_t base, uint32_t off, uint32_t val) {*(volatile uint32_t *)(base + off) = val;}
 int lidClosed() {return !sheng_sleep_lid_wakes(*reg(SHENG_SLEEP_LID_GPIO, kIo));}
 
 void prepare() {
@@ -260,6 +296,46 @@ void prepare() {
     }
 }
 
+// PDC v3.2 line arming: set the trigger type + irq_enable in the PDC IRQ_CFG page and gate delivery
+// through ArmCpu SPIs. Disabled unless the live board's pin numbers were supplied at probe.
+uint32_t pdcCfg(uint32_t pin) {return rd32(gPdc, SHENG_PDC_IRQ_CFG_BASE + 4u * pin);}
+void pdcWriteCfg(uint32_t pin, uint32_t val) {wr32(gPdc, SHENG_PDC_IRQ_CFG_BASE + 4u * pin, val);}
+void pdcArmLine(uint32_t pin, uint32_t type, uint32_t intid, bool isGpio) {
+    if (!pin || !gPdc || !armcpu_spi_mask || !sheng_wake::pdcVersionOk(gPdcVersion)) return;
+    pdcWriteCfg(pin, sheng_wake::pdcArmCfg(pdcCfg(pin), type, isGpio));
+    barrier();
+    if (armcpu_spi_mask(intid, false) != 0) return;
+    gPdcArmed |= (intid == gPdcHallIntid ? sheng_wake::kShengWakeLidBit :
+                  intid == gPdcKbdIntid ? sheng_wake::kShengWakeKeyboardBit :
+                  intid == gPdcSpmiIntid ? (sheng_wake::kShengWakePowerBit | sheng_wake::kShengWakeAlarmBit) : 0u);
+}
+void pdcDisarm() {
+    if (!gPdc) return;
+    if (gPdcHallPin) pdcWriteCfg(gPdcHallPin, sheng_wake::pdcDisarmCfg(pdcCfg(gPdcHallPin), true));
+    if (gPdcKbdPin) pdcWriteCfg(gPdcKbdPin, sheng_wake::pdcDisarmCfg(pdcCfg(gPdcKbdPin), true));
+    if (gPdcSpmiPin) pdcWriteCfg(gPdcSpmiPin, sheng_wake::pdcDisarmCfg(pdcCfg(gPdcSpmiPin), false));
+    barrier();
+    if (armcpu_spi_mask) {
+        if (gPdcHallIntid) (void)armcpu_spi_mask(gPdcHallIntid, true);
+        if (gPdcKbdIntid) (void)armcpu_spi_mask(gPdcKbdIntid, true);
+        if (gPdcSpmiIntid) (void)armcpu_spi_mask(gPdcSpmiIntid, true);
+    }
+    gPdcArmed = 0u;
+}
+void pdcArm() {
+    if (!gPdc || !armcpu_spi_mask || !sheng_wake::pdcVersionOk(gPdcVersion)) return;
+    if ((gPdcAttached & sheng_wake::kShengWakeLidBit) && (gWakeWant & sheng_wake::kShengWakeLidBit))
+        pdcArmLine(gPdcHallPin, SHENG_PDC_EDGE_RISING, gPdcHallIntid, true);
+    if ((gPdcAttached & sheng_wake::kShengWakeKeyboardBit) && (gWakeWant & sheng_wake::kShengWakeKeyboardBit))
+        pdcArmLine(gPdcKbdPin, SHENG_PDC_EDGE_FALLING, gPdcKbdIntid, true);
+    if ((gPdcAttached & (sheng_wake::kShengWakePowerBit | sheng_wake::kShengWakeAlarmBit)) &&
+        (gWakeWant & (sheng_wake::kShengWakePowerBit | sheng_wake::kShengWakeAlarmBit)))
+        pdcArmLine(gPdcSpmiPin, SHENG_PDC_LEVEL_HIGH, gPdcSpmiIntid, false);
+}
+void pdcPonHandler(void *) { gSource = ShengWakePower; }
+void pdcHallHandler(void *) { gSource = ShengWakeLid; }
+void pdcKbdHandler(void *) { gSource = ShengWakeKeyboard; }
+
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_LID_INTID) {
         if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
@@ -269,6 +345,17 @@ int shouldWake(uint32_t intid) {
         return 0;
     }
     if (intid == SHENG_SLEEP_POWER_INTID && sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+    if (intid == gPdcKbdIntid && gPdcKbdIntid != 0u) {
+        uint32_t kbd = 0u;
+        const bool coverOpen = !lidClosed();
+        if (sheng_sleep_kbd_status && sheng_sleep_kbd_status(&kbd) == 0 &&
+            sheng_wake::keyboardWake(gWakeWant, coverOpen, kbd)) {gSource = ShengWakeKeyboard; return 1;}
+        return 0;
+    }
+    if (intid == gPdcSpmiIntid && gPdcSpmiIntid != 0u) {
+        if (sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+        return 0;
+    }
     return 0;
 }
 
@@ -294,7 +381,7 @@ void tick() {
     if (boot_reset_watchdog_ping) boot_reset_watchdog_ping();
 }
 
-const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, sizeof kWakeSpis / sizeof kWakeSpis[0], tick, 10};
+armcpu_sleep_board gBoard = {prepare, shouldWake, restore, gWakeSpis, 2u, tick, 10};
 
 // ArmCpu's deep wait (platform-sleep-psci): the tick above is the watchdog ping, so the watchdog goes off for the sleep instead.
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
@@ -371,6 +458,21 @@ int deepWait() {
 
 int poll(void) {
     if (sheng_buttons_sleep_check && sheng_buttons_sleep_check()) {gSource = ShengWakePower; return 1;}
+    // USB-C power change is read on the watchdog cadence (10 s): a charger can take 10 s to be seen,
+    // so it never needs fast polling (op2pro's arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes).
+    uint8_t misc = 0;
+    if ((gWakeWant & sheng_wake::kShengWakeUsbBit) && sheng_sleep_typec_misc &&
+        sheng_sleep_typec_misc(&misc) == 0 && sheng_wake::usbChanged(gUsbBefore, misc)) {
+        gSource = ShengWakeUsb;
+        return 1;
+    }
+    uint32_t kbd = 0;
+    if ((gWakeWant & sheng_wake::kShengWakeKeyboardBit) && (gPdcArmed & sheng_wake::kShengWakeKeyboardBit) == 0u &&
+        sheng_sleep_kbd_status && sheng_sleep_kbd_status(&kbd) == 0 &&
+        sheng_wake::keyboardWake(gWakeWant, !lidClosed(), kbd)) {
+        gSource = ShengWakeKeyboard;
+        return 1;
+    }
     return 0;
 }
 
@@ -383,6 +485,20 @@ uint64_t counterMs(uint64_t ticks) {
     uint64_t hz;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     return hz ? ticks / (hz / 1000) : 0;
+}
+const char *wakeReason(int source) {
+    switch (source) {
+    case ShengWakeUsb: return "sheng usb";
+    case ShengWakeKeyboard: return "sheng keyboard";
+    case ShengWakeAlarm: return "sheng alarm";
+    case ShengWakePower: return "sheng power";
+    default: return "sheng lid";
+    }
+}
+// mach_absolute_time() does not count sleep (as on a Mac); the calendar advances by the same elapsed
+// wall time (op2pro sm8750_pm_add_slept / clock_wakeup_calendar_legacy hook).
+void compensateSleepTime(uint64_t asleepNs) {
+    if (asleepNs != 0u && sheng_sleep_note_slept) sheng_sleep_note_slept(asleepNs);
 }
 
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
@@ -415,12 +531,29 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        // Baseline USB-C power state before the sleep, then arm PDC wake lines and the scheduled alarm.
+        uint8_t typec = 0;
+        gUsbBefore = (sheng_sleep_typec_misc && sheng_sleep_typec_misc(&typec) == 0)
+                   ? sheng_wake::usbPower(typec) : sheng_wake::UsbPower{false, false};
+        pdcArm();
+        uint32_t timerS = gSleepMaxS;
+        if (gAlarmUtc != 0u) {
+            clock_sec_t nowUtc = 0;
+            clock_usec_t nowUsec = 0;
+            clock_get_calendar_microtime(&nowUtc, &nowUsec);
+            timerS = sheng_wake::timerSeconds(gSleepMaxS, gAlarmUtc, static_cast<uint32_t>(nowUtc));
+        }
+        if (armcpu_sleep_wake_after) (void)armcpu_sleep_wake_after(1, timerS);
         goDown();
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, depth %u (psci %x), lid %s; wakes by lid %s, power key %s\n",
+        IOLog("sheng sleep: sleeping, depth %u (psci %x), lid %s; wakes by lid %s, power key %s, usb %s, keyboard %s, alarm %s, pdc %u/%u, timer %u s\n",
               gDepthNow, gStates[gDepthNow <= (uint32_t)ShengSleepSS3 ? gDepthNow : (uint32_t)ShengSleepC4], gLidClosedAtSleep ? "closed" : "open",
-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO",
+              (gWakeWant & sheng_wake::kShengWakeUsbBit) ? "yes" : "NO",
+              (gWakeWant & sheng_wake::kShengWakeKeyboardBit) ? "yes" : "NO",
+              (gWakeWant & sheng_wake::kShengWakeAlarmBit) ? "yes" : "NO",
+              gPdcArmed, gPdcAttached, timerS);
         break;
     }
     case kIOMessageSystemWillNotSleep: {
@@ -429,6 +562,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         comeUp();
+        pdcDisarm();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -447,7 +581,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     }
     case kIOMessageSystemWillPowerOn:
-        if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
+        if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, wakeReason(gSource));
         break;
     case kIOMessageSystemHasPoweredOn: {
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
@@ -455,6 +589,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         comeUp();
+        pdcDisarm();
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -465,15 +600,21 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
-        if (root && sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
-            root->requestUserActive(root, gSource == ShengWakePower ? "sheng power" : "sheng lid");
+        const bool extendedFullWake = (gSource == ShengWakeUsb || gSource == ShengWakeKeyboard || gSource == ShengWakeAlarm);
+        if (root && (extendedFullWake ||
+                     sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0))) {
+            root->requestUserActive(root, wakeReason(gSource));
         }
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
         // asleep_ticks are counter ticks (CNTFRQ), not the Mach timebase.
+        const uint64_t asleepMs = counterMs(st.asleep_ticks);
+        gSleptNs = asleepMs * 1000000ULL;
+        compensateSleepTime(gSleptNs);
         IOLog("sheng sleep: woke by %s (intid %u) after %llu ms; sleeps %u, spurious %u, masked %u, ticks %u, unarmed %u, cpu_off failures "
-              "%u, phase %u (gen=%u intent=%d)\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, counterMs(st.asleep_ticks),
-              st.entries, st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase, wakeGen, matchedIntent);
+              "%u, phase %u (gen=%u intent=%d pdc=%u/%u)\n", sheng_sleep_woke_by(st.last_reason, gSource), st.last_intid, asleepMs,
+              st.entries, st.spurious, st.masked, st.ticks, st.unarmed, st.cpu_off_failures, st.phase, wakeGen, matchedIntent,
+              gPdcArmed, gPdcAttached);
         break;
     }
     default:
@@ -495,6 +636,49 @@ void sleepThread(void *, wait_result_t) {
     sheng_sleep_stats[5] = rc;
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
+    // P1-5: PDC interrupt-driven wake lines. Pin numbers must come from the live DTB
+    // (pinctrl-sm8550.c / sm8550.dtsi qcom,pdc-ranges), never from another SoC.
+    PE_parse_boot_argn("sheng-sleep-wake", &gWakeWant, sizeof gWakeWant);
+    uint32_t maxS = 0;
+    if (PE_parse_boot_argn("sheng-sleep-max", &maxS, sizeof maxS)) gSleepMaxS = maxS;
+    unsigned hallPin = 0, kbdPin = 0, spmiPin = 0;
+    if (PE_parse_boot_argn("sheng-sleep-pdc-pins", &hallPin, sizeof hallPin)) {
+        // Encoded as hall*1000000 + kbd*1000 + spmi, all decimal; 0 disables a line.
+        gPdcHallPin = hallPin / 1000000u;
+        gPdcKbdPin = (hallPin / 1000u) % 1000u;
+        gPdcSpmiPin = hallPin % 1000u;
+        gPdcHallIntid = gPdcHallPin ? sheng_wake::pdcPinToIntid(gPdcHallPin) : 0u;
+        gPdcKbdIntid = gPdcKbdPin ? sheng_wake::pdcPinToIntid(gPdcKbdPin) : 0u;
+        gPdcSpmiIntid = gPdcSpmiPin ? sheng_wake::pdcPinToIntid(gPdcSpmiPin) : 0u;
+        IODeviceMemory *pdcMem = IODeviceMemory::withRange(SHENG_PDC_BASE, SHENG_PDC_SIZE);
+        gPdcMap = pdcMem ? pdcMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        if (pdcMem) pdcMem->release();
+        gPdc = gPdcMap ? static_cast<uintptr_t>(gPdcMap->getVirtualAddress()) : 0;
+        if (gPdc) {
+            gPdcVersion = rd32(gPdc, SHENG_PDC_VERSION_REG);
+            if (sheng_wake::pdcVersionOk(gPdcVersion) && armcpu_spi_attach) {
+                if (gPdcHallIntid && armcpu_spi_attach(gPdcHallIntid, false, pdcHallHandler, nullptr, nullptr, nullptr) == 0)
+                    gPdcAttached |= sheng_wake::kShengWakeLidBit;
+                if (gPdcKbdIntid && armcpu_spi_attach(gPdcKbdIntid, true, pdcKbdHandler, nullptr, nullptr, nullptr) == 0)
+                    gPdcAttached |= sheng_wake::kShengWakeKeyboardBit;
+                if (gPdcSpmiIntid && armcpu_spi_attach(gPdcSpmiIntid, false, pdcPonHandler, nullptr, nullptr, nullptr) == 0)
+                    gPdcAttached |= sheng_wake::kShengWakePowerBit | sheng_wake::kShengWakeAlarmBit;
+                uint32_t n = 2u;
+                if (gPdcAttached & sheng_wake::kShengWakeLidBit) gWakeSpis[n++] = gPdcHallIntid;
+                if (gPdcAttached & sheng_wake::kShengWakeKeyboardBit) gWakeSpis[n++] = gPdcKbdIntid;
+                if (gPdcAttached & (sheng_wake::kShengWakePowerBit | sheng_wake::kShengWakeAlarmBit)) gWakeSpis[n++] = gPdcSpmiIntid;
+                gWakeSpiCount = n;
+                gBoard.wake_spi_count = n;
+                // Only still-unarmed sources need fast polling; USB-C is read on the 10 s watchdog cadence.
+                if (!sheng_wake::needFastPoll(gWakeWant, gPdcAttached)) gPollMs = 10000u;
+            } else {
+                gPdc = 0;   // unsupported PDC version: fall back to the TLMM/SPMI polling path
+            }
+        }
+        IOLog("sheng sleep: pdc v%x attached=%x wake=%x poll=%u ms (pins %u/%u/%u intids %u/%u/%u)\n",
+              gPdcVersion, gPdcAttached, gWakeWant, gPollMs, gPdcHallPin, gPdcKbdPin, gPdcSpmiPin,
+              gPdcHallIntid, gPdcKbdIntid, gPdcSpmiIntid);
+    }
     // PSCI state words for depths 0..3 come from the board's live DTB idle-states; pass them with
     // platform-sleep-states=0,40000004,<cl5>,<ss3> and raise the depth with platform-sleep-depth=0..3.
     // Without them the board stays at C4 (0x40000004): cluster collapse 0x41000044 reset to fastboot on lid wake.
@@ -579,4 +763,12 @@ extern "C" void sheng_sleep_format_status(char *buf, size_t cap) {
              gDepthNow, gDepth, gStates[gDepth <= (uint32_t)ShengSleepSS3 ? gDepth : (uint32_t)ShengSleepC4],
              sheng_deep_sleep_stats[4], sheng_deep_sleep_stats[1], sheng_deep_sleep_stats[2],
              sheng_deep_sleep_stats[3], gCut, sheng_deep_sleep_stats[6], rpmh);
+}
+
+// P2-8: one-line extended wake-source / PDC / time-compensation status (sysctl kern.sheng.sleep_wake).
+extern "C" void sheng_sleep_format_wake(char *buf, size_t cap) {
+    snprintf(buf, cap, "want=%x attached=%x armed=%x poll=%u ms pdc=%x/%x/%x intids=%u/%u/%u wake=%s slept=%llu ms alarm=%u max=%u sleeps=%d",
+             gWakeWant, gPdcAttached, gPdcArmed, gPollMs, gPdcHallPin, gPdcKbdPin, gPdcSpmiPin,
+             gPdcHallIntid, gPdcKbdIntid, gPdcSpmiIntid, sheng_sleep_woke_by(armcpu_sleep_stats.last_reason, gSource),
+             (unsigned long long)(gSleptNs / 1000000ULL), gAlarmUtc, gSleepMaxS, sheng_sleep_stats[1]);
 }
